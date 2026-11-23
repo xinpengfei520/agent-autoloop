@@ -247,6 +247,11 @@
           "type": "string",
           "maxLength": 500
         },
+        "limitedUntil": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "(Z|[+-]\\d\\d:\\d\\d)$"
+        },
         "session": {
           "type": "string",
           "maxLength": 500
@@ -443,6 +448,9 @@
             "prompt": {
               "type": "string"
             },
+            "title": {
+              "type": "string"
+            },
             "emits": {
               "type": "object",
               "properties": {
@@ -544,6 +552,12 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/context-decided"
+              }
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
               }
             }
           },
@@ -905,9 +919,15 @@
         },
         "at": {
           "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "required": ["card", "title", "options", "choice", "chosen", "text", "about", "by", "at"],
+      "required": ["card", "title", "options", "choice", "chosen", "text", "about", "by", "at", "events"],
       "additionalProperties": true
     },
     "context-timer": {
@@ -921,9 +941,15 @@
         },
         "at": {
           "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "required": ["key", "about", "at"],
+      "required": ["key", "about", "at", "events"],
       "additionalProperties": true
     },
     "context-open": {

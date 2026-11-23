@@ -14,6 +14,7 @@ import { privateDirectory } from "../host/files.ts";
 import {
   aboveDesktop,
   installService,
+  leftToSystem,
   removeService,
   restartService,
   runningUp,
@@ -24,7 +25,7 @@ import {
   untilAnswering,
 } from "../host/service.ts";
 import { versionLine } from "../host/version.ts";
-import { colorFor, render } from "./status.ts";
+import { clockFor, colorFor, render, replayCommand, skippedLine } from "./status.ts";
 import { attemptsOf, newFailure, waitingRetry } from "./try.ts";
 
 const ROOT = path.join(import.meta.dirname, "..");
@@ -49,9 +50,11 @@ const HELP = `Agent 自动化中台
   agent-autoloop check [文件]            检查规则文件，不碰中台；不写文件就查 rules.json
   agent-autoloop rules explain [文件]    按本机 rules.json（或指定草稿）说明生效的规则、Agent、通道和下次定时
   agent-autoloop pause <规则> [--reason 原因] [--until 时间]
-                                    暂停一条规则：到点不跑、来事件不接，直到恢复
+                                    暂停一条规则：到点不跑、来事件不接也不排队，直到恢复
   agent-autoloop resume <规则>
-                                    恢复；错过的时段不补跑
+                                    恢复，列出暂停期间跳过的事件；错过的时段不补跑
+  agent-autoloop replay <规则> --since <时间>
+                                    补跑这条规则从这个时间起暂停时跳过的事件，每条只补一次
   agent-autoloop run <规则> [--subject 对象] [--reason 说明]
                                     立即运行一轮，照常排队派活
   agent-autoloop emit <类型> [--dry-run] [--subject x] [--summary x] [--detail x] [--link x] [--id x] [--key 来源密钥]
@@ -156,6 +159,10 @@ rules.json 里这个定时任务要写 cwd；你答了，中台叫醒它的 Agen
   resolve: { flags: [], usage: "用法：agent-autoloop resolve <卡片> <结果>" },
   restore: { flags: ["yes"], usage: RESTORE_USAGE },
   resume: { flags: [], usage: "用法：agent-autoloop resume <规则>" },
+  replay: {
+    flags: ["since"],
+    usage: "用法：agent-autoloop replay <规则> --since <时间>（恢复时打印的就是这条命令）",
+  },
   rules: { flags: [], usage: "用法：agent-autoloop rules explain [文件]" },
   runs: { flags: ["before", "json"], usage: RUNS_USAGE },
   run: { flags: ["subject", "reason"], usage: "用法：agent-autoloop run <规则> [--subject 对象] [--reason 说明]" },
@@ -285,7 +292,7 @@ function commandWords(line: string) {
 /** What was asked for on the command line, or whichever of the usual Agents is installed. */
 async function agentsToUse(named: Flags, worker: string) {
   const agents: Record<string, { name: string; worker: string; use: string; command?: string[] }> = {};
-  const { adapterFor, findProgram } = await import("../worker/agents.ts");
+  const { adapterFor, onPath } = await import("../worker/agents.ts");
   const command = text(named.command);
   if (command) {
     const words = commandWords(command);
@@ -294,14 +301,8 @@ async function agentsToUse(named: Flags, worker: string) {
     const [first] = words;
     const there = /[\\/]/.test(first)
       ? existsSync(path.resolve(first))
-      : /^[\w.+@-]+$/.test(first) &&
-        (() => {
-          try {
-            return Boolean(findProgram(first));
-          } catch {
-            return false;
-          }
-        })();
+      : // Where the rule will look, not where a built-in Agent may also look: a rule's command runs in a login shell.
+        /^[\w.+@-]+$/.test(first) && Boolean(onPath(first));
     if (!there) return fail(`找不到 ${first}：先装好它，或者在 --command 里写它的完整路径。`);
     agents.agent = { name: "Agent", worker, use: "command", command: words };
     return agents;
@@ -484,8 +485,8 @@ async function runs(args: string[]) {
   if (rest.length > 1 || named.before === true) return fail(RUNS_USAGE);
   const before = named.before === undefined ? undefined : runOf(named.before, RUNS_USAGE);
   const owner = ownerClient();
-  const { findRuns, runsText } = await import("./runs.ts");
-  const found = await findRuns((at) => owner.state(at), { rule: rest[0], before });
+  const { readRuns, runsText } = await import("./runs.ts");
+  const found = await readRuns(owner, rest[0], before);
   if (named.json !== undefined) return console.log(JSON.stringify({ runs: found.runs, before: found.more }, null, 2));
   const color = colorFor(process.stdout, process.env);
   console.log(runsText(found, { rule: rest[0], color, columns: process.stdout.columns }));
@@ -525,14 +526,55 @@ async function pause(args: string[]) {
   };
   if (!rest[0]) return fail(TAKES.pause.usage);
   const done = await ownerClient().pause(rest[0], body);
-  console.log(done.changed ? `暂停了「${done.rule}」。` : `「${done.rule}」本来就暂停着。`);
+  const { since, until, skipped } = done.paused;
+  const ends = until ? `，${localClock().when(until)} 自动恢复` : "";
+  const lines = [done.changed ? `暂停了「${done.rule}」${ends}。` : `「${done.rule}」本来就暂停着${ends}。`];
+  // A schedule lets its moments pass and keeps no events.
+  if (skipped === null) lines.push("暂停期间到点不跑，恢复后也不补跑错过的时段。");
+  else if (!until) lines.push("暂停期间来的事件这条规则不接，也不排队等恢复；恢复时会列出这些事件，可以补跑。");
+  // Nobody reads anything when a pause ends by itself, so the way to replay is told now.
+  else
+    lines.push(
+      "暂停期间来的事件这条规则不接，也不排队；到时不会列出，之后补跑：",
+      `  ${replayCommand(done.rule, since)}`,
+    );
+  if (skipped?.count) lines.push(`到现在跳过了 ${skipped.count} 条事件。`);
+  console.log(lines.join("\n"));
 }
+
+/** Times from the hub as they read here, for what answers a command rather than the state. */
+const localClock = () =>
+  clockFor({ now: new Date().toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
 
 async function resume(args: string[]) {
   const { rest } = flags(args);
   if (!rest[0]) return fail(TAKES.resume.usage);
   const done = await ownerClient().resume(rest[0]);
-  console.log(done.changed ? `恢复了「${done.rule}」。` : `「${done.rule}」本来就没暂停。`);
+  if (!done.changed) return console.log(`「${done.rule}」本来就没暂停。`);
+  const { since, skipped } = done.paused ?? {};
+  const { when } = localClock();
+  const lines = [`恢复了「${done.rule}」。`];
+  if (skipped === null) lines[0] += "错过的时段不补跑，从下一个时刻照常跑。";
+  else if (skipped?.count === 0) lines[0] += "暂停期间没有跳过事件。";
+  else if (skipped) {
+    lines[0] += `暂停期间（${when(since)} 起）跳过了 ${skipped.count} 条事件，没有补跑：`;
+    const room = Math.min(process.stdout.columns || 100, 120) - 2;
+    for (const event of skipped.events) lines.push(`  ${skippedLine(event, room, when)}`);
+    if (skipped.count > skipped.events.length) {
+      lines.push(`  共 ${skipped.count} 条，这里列出最近 ${skipped.events.length} 条`);
+    }
+    lines.push(`补跑这 ${skipped.count} 条：${replayCommand(done.rule, since)}`);
+  }
+  console.log(lines.join("\n"));
+}
+
+async function replay(args: string[]) {
+  const { named, rest } = flags(args);
+  const since = text(named.since);
+  if (!rest[0] || !since) return fail(TAKES.replay.usage);
+  const done = await ownerClient().replay(rest[0], { since });
+  if (!done.events.length) return console.log("没有要补跑的事件：这段时间没有跳过的，或者都已经补跑过了。");
+  console.log(`补跑了 ${done.events.length} 条，排上了第 ${done.runs.join("、")} 轮。`);
 }
 
 async function runNow(args: string[]) {
@@ -592,7 +634,14 @@ async function doctor() {
           say(!problem, problem ?? `${agent.name} 可以用`);
         }
       }
-      for (const channel of state.channels) say(channel.online, `${channel.name}${channel.online ? "在线" : "不在线"}`);
+      for (const channel of state.channels) {
+        say(channel.online, `${channel.name}${channel.online ? "在线" : "不在线"}`);
+        const failure = channel.lastFailure;
+        if (!failure) continue;
+        // Not "still retrying": a card closed before it got through is never tried again, though its failure stays the last.
+        const tried = `试了 ${failure.tries} 次${failure.givenUp ? "，已经不再重试" : ""}`;
+        say(false, `${channel.name}最近一张卡片（#${failure.card}）没送到：${failure.error}（${tried}）`);
+      }
       const manual = path.join(ROOT, "skills", "agent-autoloop", "SKILL.md");
       if (!state.channels.length) {
         console.log(`○ 还没接通道：Agent 问你时不会主动告诉你，要自己运行 agent-autoloop status 看。接法见 ${manual}`);
@@ -813,6 +862,8 @@ async function service(args: string[]) {
   if (args[0] === "install") {
     // Installing over kept data comes here and not to init, and uninstalling took the links away.
     linkSkill();
+    const told = leftToSystem();
+    if (told) return console.log(told);
     installService();
     return waitForHub();
   }
@@ -873,6 +924,7 @@ const commands: Record<string, () => unknown> = {
   rules: () => rulesCommand(args),
   pause: () => pause(args),
   resume: () => resume(args),
+  replay: () => replay(args),
   run: () => runNow(args),
   key: () => key(args),
   emit: () => emit(args),
