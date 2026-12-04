@@ -492,6 +492,9 @@ function scheduleReview(draft: Draft, run: Row, later: Later) {
   add(draft, "timers", { ...fields, rule, lane, key: later.key, source, event_id: null, created_at: draft.at });
 }
 
+const sameEvent = (kept: Row, sent: Row) =>
+  (["type", "subject", "summary", "detail", "link"] as const).every((field) => kept[field] === (sent[field] ?? ""));
+
 /** A receipt takes effect here, all of it in the one fact. */
 function applyReceipt(draft: Draft, run: Row, result: Result) {
   const { id } = run;
@@ -522,7 +525,10 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
     if (rule?.emits && typeMatches(rule.emits.types, event.type)) {
       const sent = ingest(draft, rule.emits.source, { ...event, hops: hopsOf(draft, run) + 1 });
       // A number already taken is an earlier event's, perhaps another source's: what it says isn't what this receipt sent.
+      // Sending the same thing again under its fixed number is how sources stay idempotent, so only a clash is told.
       if (!sent.duplicate) emitted.push(sent.event);
+      else if (!sameEvent(draft.view.get("events", sent.event)!, event))
+        rejected.push({ what: "events", reason: `事件「${event.id}」这个编号已经记过另一件事，这次没有记` });
     } else rejected.push({ what: "events", reason: `规则「${run.rule}」没有写可以发 ${event.type}` });
   }
   // The source whose event this run took reads them back (`eventOutcome`); nothing else links them to the run.
@@ -549,10 +555,13 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
   let rejected: Rejected[] = [];
   // Told to stop, one that failed first has stopped all the same: trying again would start what the owner ended.
   if (result.outcome === "cancelled" || (result.outcome === "failed" && run.cancel_at)) {
+    // A failure here is the worker saying it couldn't see the stop finish: that, not "stopped", is what happened.
+    const error = result.outcome === "failed" ? result.error?.trim().replace(/[。.]+$/, "") : undefined;
     put(draft, "runs", id, {
       state: "cancelled",
       finished_at: draft.at,
       summary: result.summary ?? "",
+      ...(error ? { error } : {}),
       cancel_at: null,
     });
     clearFiredTimers(draft, run);
@@ -629,7 +638,11 @@ function nextCard(draft: Draft, channel: string) {
     }
     const attempt = { tries: delivery.tries + 1, first_try_at: firstTry ?? draft.at, not_before: iso(now + MINUTE) };
     put(draft, "deliveries", key, { card_id: card.id, channel, ...attempt });
-    return cardView(card, draft.env, delivery.ref, draft.rules.channels[channel]?.links === true);
+    // The lane lets a channel send the card back to where its matter came from; the card page doesn't get it.
+    return {
+      ...cardView(card, draft.env, delivery.ref, draft.rules.channels[channel]?.links === true),
+      lane: card.lane,
+    };
   }
   return null;
 }
@@ -879,7 +892,18 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       clearFiredTimers(draft, run);
       closeStopped(draft, id, "已停止");
     } else if (run.state === "claimed") put(draft, "runs", id, { cancel_at: draft.at });
-    else throw new InputError("这一轮已经结束了");
+    // No worker reports this round any more, so there is no process a stop could reach and nothing to wait for: the owner
+    // ending it is the whole of it. The summary says it went quiet rather than that it stopped, which nobody knows.
+    else if (run.state === "unknown") {
+      put(draft, "runs", id, {
+        state: "cancelled",
+        finished_at: draft.at,
+        summary: "本人停掉：这一轮早已没有回音",
+        cancel_at: null,
+      });
+      clearFiredTimers(draft, run);
+      closeStopped(draft, id, "本人不再等了");
+    } else throw new InputError("这一轮已经结束了");
   },
   resolve(draft, id, reason, by) {
     const card = draft.view.get("cards", id);
