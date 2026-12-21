@@ -10,8 +10,9 @@
 // that doesn't say "signature" is taken for a hub failure; a webhook's secret leaks into anything it returns; the owner's
 // key opens the worker's door; a page other than a card's exists; a card's link still answers or shows the card after its
 // week, or sends you to a command that doesn't work; a link opens when no channel takes links; a channel isn't told which
-// matter a card is about, so a task sent in one chat can't be answered in that chat; an empty or malformed choice selects an
-// option.
+// matter a card is about, so a task sent in one chat can't be answered in that chat; a card's note left for the next
+// round goes to a channel or shows on its link page; an empty or malformed choice selects an option; a resolve's
+// reason limit counts characters, not UTF-16 code units.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -267,6 +268,41 @@ test("a channel is told which matter a card is about, so it can answer where the
   );
 });
 
+test("a card's note left for the next round goes neither to a channel nor to its link page", async () => {
+  const title = "内部备注不外传";
+  const about = "只留给下一轮的备注-56，不外传";
+  createCard({
+    key: "about-56",
+    kind: "ask",
+    title,
+    text: "选一个",
+    options: ["甲", "乙"],
+    rule: "意见",
+    lane: "#about-56",
+    about,
+  });
+  let card: any;
+  for (;;) {
+    const { json } = await call("/v1/cards/next?wait=0", { key: keys.plain });
+    if (!json.card) break;
+    if (json.card.title === title) card = json.card;
+    await call(`/v1/cards/${json.card.id}/delivered`, {
+      key: keys.plain,
+      body: { version: json.card.version, ref: "p" },
+    });
+  }
+  assert.ok(card, "the channel got the card");
+  assert.equal(card.lane, "#about-56", "the channel still knows which matter to answer in");
+  assert.ok(
+    !("about" in card) && !JSON.stringify(card).includes(about),
+    "the note stays on the hub, out of the channel",
+  );
+  const page = await call(new URL(card.link).pathname);
+  assert.equal(page.status, 200);
+  assert.ok(page.text.includes(title), "the link shows the card");
+  assert.ok(!page.text.includes(about), "the note is not on the public page either");
+});
+
 test("the owner's key reads everything, answers, resolves and stops; nothing else does, and there's no sign-in", async () => {
   assert.equal((await call("/v1/login/code", { key: keys.owner, body: {} })).status, 404);
   assert.equal((await call("/login?code=x", { redirect: "manual" })).status, 404);
@@ -298,6 +334,18 @@ test("the owner's key reads everything, answers, resolves and stops; nothing els
   assert.equal((await call(`/v1/runs/${waiting.json.job.run}/cancel`, { body: {} })).status, 401);
   assert.equal((await call(`/v1/runs/${waiting.json.job.run}/cancel`, { key: keys.owner, body: {} })).status, 200);
   assert.deepEqual((await call("/v1/work?claim=c-11&wait=0", { key: keys.w1 })).json.cancel, [waiting.json.job.run]);
+});
+
+test("resolving a card counts the reason in characters, not UTF-16 code units", async () => {
+  const emoji = "😀".repeat(1000);
+  const ok = createCard({ key: "resolve-codepoints", kind: "notice", title: "按码点结案", text: "内容" }).card;
+  const accepted = await call(`/v1/cards/${ok}/resolve`, { key: keys.owner, body: { reason: emoji } });
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(accepted.json, { changed: true });
+  const over = createCard({ key: "resolve-codepoints-over", kind: "notice", title: "按码点超限", text: "内容" }).card;
+  const refused = await call(`/v1/cards/${over}/resolve`, { key: keys.owner, body: { reason: emoji + "😀" } });
+  assert.equal(refused.status, 400);
+  assert.match(refused.json.error, /1000/);
 });
 
 const form = (path: string, fields: string) =>
