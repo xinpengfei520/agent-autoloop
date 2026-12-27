@@ -13,8 +13,9 @@
 // Words on an answer or a notice that aren't text crash instead of being refused; an answer to a card whose rule has gone
 // crashes or starts something; closing or reporting a failure on a card that isn't there, or wasn't handed over, crashes.
 // A stopped run's receipt takes effect, or the answer it carried shows as carried out. A failed run merged with what came
-// in meanwhile loses the session of the answer in it, or has it wiped by what had none. A run with events from two
-// sources is given, or closes, cards that have no source. A channel that takes a card and never reports gets it for ever.
+// in meanwhile loses the session of the answer in it, or has it wiped by what had none. A re-told notice keeps its old
+// title or closed time. A run with events from two sources is given, or closes, cards that have no source. A channel that
+// takes a card and never reports gets it for ever.
 // A card closed while its first message is on the way never gets that message updated.
 // After a rule moves to another group, its next run isn't given the cards its earlier runs left open (issue #362).
 // A channel whose program keeps coming but whose last card didn't get through looks fine in the state (issue #290).
@@ -37,7 +38,9 @@ import { at, setup } from "./helpers.ts";
 import { render } from "../plugins/feishu/channel.ts";
 import { formatWhy } from "../cli/why.ts";
 
-setup("cards");
+// Importing a renderer must not bind the runtime to the caller's installation before setup.
+const testHome = setup("cards");
+assert.equal((await import("../host/home.ts")).HOME, testHome);
 const { ingest } = await import("./hub.ts");
 const { cancel, claimNext, execute, finish, heartbeat, started, sweep, why } = await import("./hub.ts");
 const { answer, resolve, nextCard, delivered, failed, tell, cardByToken, getView, stateOf } = await import("./hub.ts");
@@ -406,6 +409,7 @@ test("a run may resolve only what it was given to check, and a bad id doesn't sp
       resolve: [
         { card: mine, reason: "原站恢复了" },
         { card: elsewhere, reason: "越界" },
+        { card: mine, reason: "重复处理不能覆盖第一次的结果" },
         { card: 9999, reason: "没这张" },
       ],
     },
@@ -413,11 +417,11 @@ test("a run may resolve only what it was given to check, and a bad id doesn't sp
   );
   assert.deepEqual(
     receipt.rejected.map((r) => r.card),
-    [elsewhere, 9999],
+    [elsewhere, mine, 9999],
   );
   assert.deepEqual(
     receipt.rejected.map((r) => r.reason),
-    ["不在本轮核对范围", "不在本轮核对范围"],
+    ["不在本轮核对范围", "不在本轮核对范围", "不在本轮核对范围"],
   );
   assert.equal(one<{ state: string }>("SELECT state FROM runs WHERE id = ?", [job.run])!.state, "done");
   assert.deepEqual([card(mine).state, card(mine).result], ["closed", "原站恢复了"]);
@@ -860,14 +864,19 @@ test("what only needed saying is told once per key; given up, it can be told aga
   for (const minute of [0, 1, 3, 7, 15, 25, 35, 45, 55])
     failed("chat", first.card, nextCard("chat", at(minute))!.version, "挂了", at(minute));
   assert.equal(nextCard("chat", at(60)), null);
-  const again = tell("source:app:k", "应用", "周报（更新）", at(70));
+  const again = tell("source:app:k", "应用（更新）", "周报（更新）", at(70));
   assert.deepEqual(
     [again.card, again.duplicate],
     [first.card, false],
     "told again, it goes out at once with its new words",
   );
-  assert.equal(nextCard("chat", at(70))?.text, "周报（更新）");
-  assert.equal(nextCard("plain", at(70))?.text, "周报（更新）");
+  const chat = nextCard("chat", at(70))!;
+  assert.equal(chat.title, "应用（更新）");
+  assert.equal(chat.text, "周报（更新）");
+  assert.equal(chat.closedAt, new Date(at(70)).toISOString(), "it is closed again at the time it was told");
+  const plain = nextCard("plain", at(70))!;
+  assert.equal(plain.title, "应用（更新）");
+  assert.equal(plain.text, "周报（更新）");
 });
 
 test("what only needed saying goes stale: a channel coming back after a day doesn't get yesterday's", () => {
