@@ -95,11 +95,15 @@ function scope(bare: string, main: string, head: string, config: Settings, since
       return plain && matches(path, config.internal);
     });
   // Text taken out of the project's internal documents needs no reviewer. Text added to them does: prose that costs
-  // nothing to add only grows, and restates what the code, the tests and the pull request already say.
+  // nothing to add only grows, and restates what the code, the tests and the pull request already say. A binary diff
+  // has no line counts (`-`): it is a content change, not merely text taken out, so it needs review too.
   const addsText = () =>
     git(bare, "diff", ...DIFF, "--numstat", base, head, "--")
       .split("\n")
-      .some((line) => Number(line.split("\t")[0]) > 0);
+      .some((line) => {
+        const added = Number(line.split("\t")[0]);
+        return !Number.isFinite(added) || added > 0;
+      });
   return {
     base,
     paths,
@@ -359,13 +363,20 @@ export async function reviewDelivery(
   if (byAgent && !policy) throw new Error("--review-by-agent 需要共用审查策略");
   const changed = scope(bare, main, head, config);
   const contentMode = options.riskCommand !== undefined;
-  if (!byAgent && !changed.needsReview && !rewound && (!contentMode || !changed.paths.length))
+  const reviewOnlyLabel = pr.labels.some((label: any) => label.name === "deliver-review");
+  if (
+    !byAgent &&
+    !changed.needsReview &&
+    !changed.mustReview &&
+    !reviewOnlyLabel &&
+    !rewound &&
+    (!contentMode || !changed.paths.length)
+  )
     return current.rounds.length || current.unhandled.length ? unhandled(current) : { docsOnly: true };
 
   const trusted = policy?.trusted_submitters ?? config.review.trusted;
   const agents = policy?.agents ?? config.review.agents;
   const agent = Object.keys(agents).length ? declaredAgent(bare, main, head, pr.number, trusted, statuses) : null;
-  const reviewOnlyLabel = pr.labels.some((label: any) => label.name === "deliver-review");
   // Agent-only plans never invoke a classifier or ask for automatic fix rechecks, even with older CLI flags.
   const highRisk =
     !byAgent &&
@@ -412,7 +423,9 @@ export async function reviewDelivery(
       promptCheck = { recheck: true, record: latestRound.text, since: !!since };
     }
     // A covered policy only reviews genuinely new changes, including on a clean rebase.
-    if (!diff?.needsReview) return [];
+    if (!diff?.paths.length) return [];
+    const requiredDeletion = reviewOnlyLabel || (!byAgent && (contentMode ? highRisk : diff.mustReview));
+    if (!diff.needsReview && !requiredDeletion) return [];
     outstanding = diff;
   } else if (latestRound?.actionable) {
     // Policy/reviewer upgraded or branch rewound: fresh full review with prior actionable findings in context.

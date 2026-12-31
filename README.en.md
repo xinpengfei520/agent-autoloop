@@ -169,6 +169,8 @@ Built-in plugins ship with the program and are enabled through configuration. Us
 | **Channels**: how cards reach you | [Desktop notifications](plugins/desktop/channel.ts) (on by default), [Feishu](plugins/feishu/channel.ts), [DingTalk / WeCom / Slack / Discord](plugins/webhook/templates.ts) | [Guide](skills/agent-autoloop/SKILL.md#接一个通道) |
 | **Delivery**: CI/CD as a plugin | [`delivery`](plugins/delivery/delivery.ts) | [Guide](skills/agent-autoloop/SKILL.md#交付流水线) |
 
+To keep a conversation, set `"resume": true` on the rule and [`"use": "codex-strict"`](plugins/codex-strict/agent.ts) on its agent. The first run starts normally. When the hub supplies a session, a writer lock or unconfirmed result stops the attempt without starting a new conversation or submitting to the desktop queue. Check the original thread and release its writer before deciding whether to trigger the work again. Upgrade both the hub and the worker before opting in.
+
 **What has been tested:** Claude Code, Codex, and ACP (with the official Codex ACP adapter) have run multi-turn Q&A and session resumption across processes. ZCode has run a question, an answer, and the resumed session. [Agentica](https://github.com/shibing624/agentica) 1.6.1 has run multi-turn Q&A and cross-process session resumption over `use: "acp"`. Feishu has run real delivery, button callbacks, and card updates. The four webhook templates have only been checked against local mock servers, and the GitLab webhook against the payloads in its docs, not a real GitLab. These text channels answer through a link, so `hub.publicUrl` must be reachable from your phone or computer.
 
 **Built-in agents through another service.** To send Claude Code or Codex to a third-party model service, or to set environment variables before it starts, write a small script that sets them and starts the program, then put `"program": "/path/to/script"` on the agent. Session resumption and usage reporting still work. See the [guide](skills/agent-autoloop/SKILL.md#接一个-agent).
@@ -238,6 +240,8 @@ Apple M5 Pro, 24 GB, Node 24.21.0. Each write is a separate request, acknowledge
 | Runtime dependencies | 0 |
 
 As history grows, the status summary slows down and the log and indexes keep using disk. The first start after a format change rebuilds from the log, which took 48.2 seconds for 1.1 million facts. [Full numbers and method](docs/protocol.md#历史增长实测) (in Chinese).
+
+Run `agent-autoloop status` to see the hub database size, write-ahead log size and available disk space. The terminal warns below 1 GiB. Existing monitors can run `agent-autoloop status --min-free-mib 2048 --json` periodically. Exit code 2 means less than 2 GiB is available and 1 means the check failed. Checks run on demand and keep all history.
 
 ## Usage and provider terms
 

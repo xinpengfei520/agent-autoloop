@@ -102,6 +102,27 @@ test("the same question isn't asked twice while it's open, and can be asked agai
   assert.equal(all("SELECT id FROM cards").length, 3);
 });
 
+test("an empty optional key falls back to the card's words instead of merging different questions", () => {
+  for (const key of ["", "   "]) {
+    clean();
+    ingest("app", note(1), at(0));
+    const job = claim("w1", at(0))!;
+    finish(
+      job.run,
+      job.token,
+      {
+        outcome: "done",
+        ask: [
+          { ...question, key, title: "要不要删旧表" },
+          { ...question, key, title: "要不要归档日志" },
+        ],
+      },
+      at(1),
+    );
+    assert.equal(all("SELECT id FROM cards").length, 2, JSON.stringify(key));
+  }
+});
+
 test("an answer wakes the thread that asked, in its session, with what it left for itself; the card then shows what was done", () => {
   clean();
   const { id } = asked(1);
@@ -877,6 +898,39 @@ test("what only needed saying is told once per key; given up, it can be told aga
   const plain = nextCard("plain", at(70))!;
   assert.equal(plain.title, "应用（更新）");
   assert.equal(plain.text, "周报（更新）");
+});
+
+test("telling again preserves a live delivery lease, its backoff and a delivered channel", () => {
+  clean();
+  const first = tell("source:app:k", "应用", "周报", at(0));
+  const chat = nextCard("chat", at(0))!;
+  const plain = nextCard("plain", at(0))!;
+  delivered("plain", first.card, plain.version, "sent", at(0));
+  const again = (minute: number) => tell("source:app:k", "应用", "新周报", at(minute));
+  assert.equal(again(0).duplicate, true);
+  assert.equal(nextCard("chat", at(0)), null);
+  failed("chat", first.card, chat.version, "挂了", at(0));
+  assert.equal(again(0).duplicate, true);
+  assert.equal(nextCard("chat", at(0)), null);
+  assert.equal(again(58).duplicate, false);
+  assert.equal(nextCard("chat", at(58))!.text, "新周报");
+  assert.equal(nextCard("plain", at(58)), null);
+});
+
+test("a re-told notice retries a failed channel whose first try timed out even if it had not given up yet", () => {
+  clean();
+  const first = tell("source:app:k", "应用", "周报", at(0));
+  failed("chat", first.card, nextCard("chat", at(0))!.version, "挂了", at(0));
+  failed("plain", first.card, nextCard("plain", at(0))!.version, "挂了", at(0));
+  for (const minute of [1, 3, 7, 15, 25, 35, 45, 55])
+    failed("chat", first.card, nextCard("chat", at(minute))!.version, "挂了", at(minute));
+  assert.equal(nextCard("chat", at(56)), null, "chat has given up");
+  const again = tell("source:app:k", "应用（更新）", "周报（更新）", at(70));
+  assert.equal(again.duplicate, false);
+  const retried = nextCard("plain", at(70));
+  assert.ok(retried, "the failed plain channel gets the re-told notice");
+  assert.equal(retried!.id, first.card);
+  assert.equal(retried!.text, "周报（更新）");
 });
 
 test("what only needed saying goes stale: a channel coming back after a day doesn't get yesterday's", () => {

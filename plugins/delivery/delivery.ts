@@ -64,6 +64,8 @@ export class DeliveryRefusal extends Error {
   }
 }
 
+export class DeliveryConflict extends DeliveryRefusal {}
+
 export class DeliverySuperseded extends Error {}
 
 /** GitHub has the full check and it is going: only GitHub's own time limits end it, so outlasting a round isn't a failure. */
@@ -163,7 +165,7 @@ async function synced(number: number, head: string, base: string, io: DeliveryIO
 
 function ensureConflictFree(pr: any, head: string) {
   if (pr.mergeable === false || pr.mergeable_state === "dirty")
-    throw new DeliveryRefusal("改动与 main 有合并冲突，请先解决后重新交付。", head);
+    throw new DeliveryConflict("改动与 main 有合并冲突，请先解决后重新交付。", head);
 }
 
 function ensureOpen(pr: any, head: string, changed: string) {
@@ -273,6 +275,7 @@ export async function deliver(
         throw new DeliverySuperseded("同步后的分支不包含原来的提交，等待重新交付");
       head = pr.head.sha;
       io.checkRerun = { head, began };
+      requiredSince = undefined;
       await status(io, head, "delivery", "pending", "已同步 main，正在审查、检查和核实发布");
       // GitHub syncs with main as it is by then, which may be newer than what was read above: against the older one, those
       // commits would be reviewed as the branch's own.

@@ -176,6 +176,23 @@ test("review uses main's points and a text-only snapshot; internal docs that onl
     rmSync(root, { recursive: true, force: true });
   }
 });
+test("deleting an internal document is still reviewed when its path is high-risk or a review was asked for", async () => {
+  using high = project(() => ({ xhigh: ["docs/*.md"] }));
+  high.write("docs/a.md", "remove me\n");
+  const highBase = high.commit();
+  rmSync(join(high.repo, "docs/a.md"));
+  const highDeleted = high.commit();
+  assert.deepEqual(await high.review(highDeleted, undefined, highBase), []);
+  assert.ok(high.reviewed());
+
+  using label = project();
+  label.write("docs/a.md", "remove me\n");
+  const labelBase = label.commit();
+  rmSync(join(label.repo, "docs/a.md"));
+  const labelDeleted = label.commit();
+  assert.deepEqual(await label.review(labelDeleted, { agent: null, required: true }, labelBase), []);
+  assert.ok(label.reviewed());
+});
 test("read-only context snapshots materialize plain files only and skip symlinks from untrusted branches", async () => {
   if (process.platform === "win32") return;
   using p = project();
@@ -348,6 +365,15 @@ test("an internal document that turns executable is read like code, not as prose
   assert.deepEqual(await p.review(p.commit()), []);
   assert.match(p.changes(), /^# 正式代码\n\n[\s\S]*now a program/);
   assert.doesNotMatch(p.changes(), /# 说明文字/);
+});
+test("changing an internal document to binary content is reviewed, not treated as deleting text", async () => {
+  using p = project();
+  p.write("docs/a.md", "some prose\n");
+  const base = p.commit();
+  writeFileSync(join(p.repo, "docs/a.md"), Buffer.from([0, 1, 2, 3, 4, 5]));
+  const head = p.commit();
+  assert.deepEqual(await p.review(head, undefined, base), []);
+  assert.ok(p.reviewed());
 });
 test("the reviewer reads the branch's final change: code it wrote and took back, and what main brought, stay out", async () => {
   using p = project();

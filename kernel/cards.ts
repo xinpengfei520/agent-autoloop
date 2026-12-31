@@ -12,7 +12,8 @@ const RESEND_AT = [0, 1, 3, 7, 15, 25, 35, 45, 55];
 /** The last resend and the minute it holds the card: after this a channel has given up. */
 const RESEND_WINDOW = 57 * MINUTE;
 
-export const matterOf = (card: Row) => card.key ?? digest(`${card.title}\n${card.text}`).slice(0, 32);
+export const matterOf = (card: Row) =>
+  card.key && card.key.trim() ? card.key : digest(`${card.title}\n${card.text}`).slice(0, 32);
 
 export function requireCard(draft: Draft, id: number) {
   const card = draft.view.get("cards", id);
@@ -98,12 +99,20 @@ export const cardInputs = {
   tell(draft: Draft, key: string, title: string, text: string) {
     const told = createCard(draft, { key, title, text, kind: "notice", fyi: true, once: true });
     if (!told.duplicate) return told;
-    // Said again after every channel gave up on it: it gets another go.
-    const givenUp = rows(draft.view, "deliveries", { card_id: told.card, given_up: 1 });
-    for (const { card_id, channel } of givenUp) {
+    // A channel can miss its entire retry window without polling again. Keep live leases and backoff intact.
+    const card = draft.view.get("cards", told.card)!;
+    const waiting = rows(draft.view, "deliveries", { card_id: told.card }).filter(
+      (delivery) =>
+        delivery.version < card.version &&
+        (delivery.given_up ||
+          (delivery.first_try_at &&
+            draft.now - Date.parse(delivery.first_try_at) > RESEND_WINDOW &&
+            (!delivery.not_before || Date.parse(delivery.not_before) <= draft.now))),
+    );
+    for (const { card_id, channel } of waiting) {
       put(draft, "deliveries", `${card_id}:${channel}`, { given_up: 0, ...NOT_TRYING });
     }
-    if (!givenUp.length) return told;
+    if (!waiting.length) return told;
     put(draft, "cards", told.card, { title, text, created_at: draft.at, closed_at: draft.at });
     return { ...told, duplicate: false };
   },

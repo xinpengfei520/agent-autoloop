@@ -167,6 +167,8 @@ Agent 结束了这一轮，问了你一个问题。它现在不占进程、不�
 | **通道**：去哪找你拍板 | [桌面通知](plugins/desktop/channel.ts)（默认开启）、[飞书](plugins/feishu/channel.ts)、[钉钉 / 企微 / Slack / Discord](plugins/webhook/templates.ts) | [说明](skills/agent-autoloop/SKILL.md#接一个通道) |
 | **交付**：把 CI/CD 也做成插件 | [`delivery`](plugins/delivery/delivery.ts) | [说明](skills/agent-autoloop/SKILL.md#交付流水线) |
 
+需要保留原会话时，在规则里写 `"resume": true`，对应 Agent 选 [`"use": "codex-strict"`](plugins/codex-strict/agent.ts)。首次照常开会话。中台指定了会话后，遇到写入锁或无法确认结果时，接单程序会停下并说明原因。先核实原会话，释放占用后再决定是否重新触发。它不会改开新会话或发到桌面队列。详见[严格续接](docs/plugins.md#严格续接)。
+
 **实测情况：** Claude Code、Codex 和 ACP（官方 Codex ACP 适配器）跑通了多轮问答和跨进程会话续接；ZCode 跑通了提问、回答后接回原会话；[Agentica](https://github.com/shibing624/agentica) 1.6.1 用 `use: "acp"` 跑通了多轮问答和跨进程会话续接；飞书跑通了发送、按钮回调和卡片更新；四种 Webhook 模板只在本地模拟服务上验证过，GitLab Webhook 按官方文档的格式测试，没连过真实 GitLab。这些文字通道靠回答链接拍板，要把 `hub.publicUrl` 配成手机或电脑能打开的地址。
 
 **内置 Agent 走第三方网关。** Claude Code、Codex 要接第三方模型服务，或者启动前要先设好环境变量，写一个设好变量再启动它的小脚本，在 Agent 里写 `"program": "脚本路径"`，会话续接和用量统计照旧，见[说明](skills/agent-autoloop/SKILL.md#接一个-agent)。
@@ -236,6 +238,8 @@ Apple M5 Pro、24 GB、Node 24.21.0。写入逐条提交，事务落盘后才应
 | 运行时依赖 | 0 |
 
 历史变大后，状态汇总会变慢，日志和索引也继续占磁盘；格式变化后的首次启动要从日志全量重建，110 万条用时 48.2 秒。[完整数据和测法](docs/protocol.md#历史增长实测)。
+
+运行 `agent-autoloop status` 可看中台主库、写前日志大小和磁盘可用空间。可用空间不足 1 GiB 时会在终端提示。已有监控可定期运行 `agent-autoloop status --min-free-mib 2048 --json`，退出码 2 表示低于 2 GiB，1 表示检查失败。只在查询时检查，保留全部历史。
 
 ## 用量与合规说明
 
