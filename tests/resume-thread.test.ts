@@ -5,6 +5,7 @@
 // a round that is or may still be running has its session opened by a second process, by a new event, an answer or a due
 // check; one such round stops its thread resuming for ever; a session that keeps failing is gone back into by each new event,
 // ten tries each, though the card said it would start over; a due check hands the previous agent's session to a new agent.
+// A withheld retry reopens a stopped session or inherits a previous agent’s session after an upgrade.
 // A rule moved to another group starts a thread's next round alongside the one still going (issue #362).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -28,12 +29,21 @@ const rules = parseRules(
 );
 const MINUTE = 60_000;
 
-function hub() {
+function hub(legacyMove = false) {
   let view = empty();
   let now = Date.UTC(2026, 10, 5, 0, 0, 0);
   const log: Fact[] = [];
   const act = (type: string, ...args: any[]) => {
     const decided = decide(view, { type, args }, now++, env);
+    // Replay the old reassignment format, which left the withheld id on the queued row.
+    if (legacyMove && type === "rules") {
+      for (const change of decided.facts.flatMap((fact) => fact.changes)) {
+        if (change.table !== "runs" || change.row?.state !== "queued") continue;
+        const old = view.get("runs", change.key);
+        if (old?.busy_session && old.agent !== change.row.agent)
+          change.row = { ...change.row, busy_session: old.busy_session };
+      }
+    }
     log.push(...decided.facts);
     view = evolve(view, decided.facts);
     return decided.value;
@@ -285,6 +295,41 @@ test("without the option, an answer doesn't open a session a round may still be 
   assert.equal(it.claim().session, null);
 });
 
+test("a busy session withheld from an answer keeps its exclusion and target across retries", () => {
+  const it = hub();
+  const without = structuredClone(rules);
+  delete without.rules.find((rule) => rule.name === "意见")!.resume;
+  it.act("rules", without);
+  it.message();
+  const asking = it.claim();
+  const ask = ["一", "二"].map((title) => ({ title, text: "x", options: ["甲", "乙"] }));
+  it.act("finish", asking.run, asking.token, { outcome: "done", session: "S", ask });
+  const [first, second] = it.cards().filter((card) => card.kind === "ask");
+  it.act("answer", first.id, { choice: 0 });
+  const lost = it.claim();
+  assert.equal(lost.session, "S");
+  it.act("started", lost.run, lost.token, { session: "S" });
+  it.loseTrack();
+  it.act("answer", second.id, { choice: 0 });
+  const held = it.claim();
+  assert.equal(held.session, null);
+  assert.equal(held.sessionBusy, true);
+  it.act("finish", held.run, held.token, { outcome: "failed", error: "adapter unavailable" });
+  it.pass(6);
+  const retry = it.claim();
+  assert.equal(retry.run, held.run);
+  assert.equal(retry.session, null);
+  assert.equal(retry.sessionBusy, true, "a retry still withholds the session while another round may use it");
+  it.act("finish", retry.run, retry.token, { outcome: "failed", error: "still unavailable" });
+  it.pass(11);
+  it.act("finish", lost.run, lost.token, { outcome: "done", session: "S" });
+  const resumed = it.claim();
+  assert.equal(resumed.run, held.run);
+  assert.equal(resumed.session, "S", "the withheld target comes back once the other round ends");
+  assert.equal(resumed.sessionBusy, undefined);
+  it.check();
+});
+
 test("a rule moved to another group under a round still going waits for it, then goes on in its session", () => {
   const it = hub();
   it.round("S");
@@ -364,5 +409,49 @@ test("a busy session is withheld, but strict workers can distinguish it from a f
   const next = it.claim();
   assert.equal(next.session, "S");
   assert.equal(next.sessionBusy, undefined);
+  it.check();
+});
+
+for (const legacy of [false, true]) {
+  test("a withheld session cannot follow a retry to a different agent" + (legacy ? " after upgrade" : ""), () => {
+    const it = hub(legacy);
+    it.round("S");
+    it.message();
+    const lost = it.claim();
+    it.loseTrack();
+    it.message();
+    const held = it.claim();
+    assert.equal(held.sessionBusy, true);
+    it.act("finish", held.run, held.token, { outcome: "failed", error: "adapter unavailable" });
+    const moved = structuredClone(rules);
+    moved.rules.find((rule) => rule.name === "意见")!.to = "a3";
+    it.act("rules", moved);
+    if (legacy) assert.equal(it.run(held.run).busy_session, "S");
+    it.act("finish", lost.run, lost.token, { outcome: "done", session: "S" });
+    it.pass(6);
+    const retry = it.claim();
+    assert.equal(retry.agent.id, "a3");
+    assert.equal(retry.session, null);
+    assert.equal(retry.sessionBusy, undefined);
+    it.check();
+  });
+}
+
+test("a withheld retry respects the owner's cancellation of the lost round", () => {
+  const it = hub();
+  it.round("S");
+  it.message();
+  const lost = it.claim();
+  it.loseTrack();
+  it.message();
+  const held = it.claim();
+  assert.equal(held.sessionBusy, true);
+  it.act("finish", held.run, held.token, { outcome: "failed", error: "adapter unavailable" });
+  it.act("cancel", lost.run);
+  it.pass(6);
+  const retry = it.claim();
+  assert.equal(retry.run, held.run);
+  assert.equal(retry.session, null);
+  assert.equal(retry.sessionBusy, undefined);
   it.check();
 });

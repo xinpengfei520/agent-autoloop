@@ -55,7 +55,8 @@ export function assignQueued(draft: Draft, run: Row) {
       : resetAt !== null && resetAt < Date.parse(run.not_before)
         ? { not_before: iso(resetAt) }
         : {};
-  const moved = agent === run.agent ? {} : { session: null, resume: wokenSession(draft, run, agent) };
+  const moved =
+    agent === run.agent ? {} : { session: null, resume: wokenSession(draft, run, agent), busy_session: null };
   put(draft, "runs", run.id, { agent, grp: rule.group, rules_version: config.version, ...moved, ...release });
 }
 
@@ -66,9 +67,12 @@ function settleSession(draft: Draft, run: Row) {
   const rule = ruleNamed(draft, run.rule);
   const thread = { rule: run.rule, lane: run.lane };
   // Re-evaluate a previous claim's exclusion on every new claim, including after an agent change.
-  if (run.busy_session) put(draft, "runs", run.id, { busy_session: null });
+  const previous = run.busy_session;
+  if (previous) put(draft, "runs", run.id, { busy_session: null });
   const carried = run.session ?? run.resume;
-  let session = carried;
+  // A withheld id may predate a stop or reassignment. Recover explicit targets from this agent's
+  // answers and timers. Ordinary events must still follow the current thread's resume policy.
+  let session = carried ?? (previous ? wokenSession(draft, run, run.agent) : null);
   if (!session && rule?.resume) {
     const [last] = rows(draft.view, "runs", { ...thread, state: ["done", "nothing", "cancelled"] }, 1, true);
     // A blocked resume keeps its target. Other stops still break the chain.
@@ -271,7 +275,9 @@ function retryLater(draft: Draft, run: Row, result: Result) {
   put(draft, "runs", id, {
     state: "queued",
     not_before: iso(notBefore),
-    ...(manual && { manual: 1 }),
+    // The owner's held-agent exception belongs to the one round they asked for. Keep it only when
+    // that round was queued behind this failed one; later automatic retries must respect the limit again.
+    manual: manual ? 1 : null,
     ...parked,
     ...failure,
   });
