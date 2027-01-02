@@ -72,11 +72,10 @@ export function render(card: Card) {
     elements: [{ tag: "div", text: { tag: "plain_text", content: label } }],
   });
   const afterwards = outcome ? [{ tag: "markdown", content: `**${outcome}**` }] : [];
-  const noteSaid =
-    card.kind === "notice" && card.answer
-      ? [{ tag: "div", text: { tag: "plain_text", content: `处理说明：${card.answer}` } }]
-      : [];
   const notice = card.kind === "notice";
+  const label = notice ? "处理说明" : card.choice !== null ? "补充说明" : "";
+  const noteSaid =
+    label && card.answer ? [{ tag: "div", text: { tag: "plain_text", content: `${label}：${card.answer}` } }] : [];
   // Both forms submit `note`; an ask uses it as the answer, a notice records it when closing the card.
   const textForm = [
     {
@@ -220,6 +219,11 @@ export default async function feishu(channel: ChannelContext) {
           ? Number(words[1])
           : null;
     if (!Number.isInteger(cardId)) return;
+    // A submitted note may be omitted, but never discard a malformed value and close the notice.
+    if (event.form_value != null && event.form_value !== "") {
+      if (!form || typeof form !== "object" || Array.isArray(form)) return;
+      if (Object.keys(form).length && typeof form.note !== "string") return;
+    }
     const note = typeof form?.note === "string" ? form.note : undefined;
     const given: { choice?: number; by?: string; ref?: string; text?: string } = {
       by: event.operator_id,
@@ -231,7 +235,8 @@ export default async function feishu(channel: ChannelContext) {
       given.text = note;
     } else {
       // A notice's only option is that it's been handled, so submitting its form picks it.
-      const choice = Number.isInteger(value?.choice) ? value.choice : form ? 0 : null;
+      const emptyNote = named && event.form_value === "" && !event.action_value;
+      const choice = Number.isInteger(value?.choice) ? value.choice : form || emptyNote ? 0 : null;
       if (choice === null) return;
       given.choice = choice;
       if (note !== undefined) given.text = note;

@@ -69,7 +69,9 @@ test("a card shows its options while it's open, and what became of it after", ()
   assert.match(said({ ...base, state: "decided", choice: 1 }), /你选了「留着」，已记录/);
   assert.ok(!said({ ...base, state: "decided", choice: 1 }).includes("callback"));
   assert.match(said({ ...base, state: "done", choice: 0, result: "删了" }), /你选了「删」。已执行：删了/);
-  assert.match(said({ ...base, state: "decided", answer: "归档" }), /你选了「归档」/);
+  const written = said({ ...base, state: "decided", answer: "归档" });
+  assert.match(written, /你选了「归档」/);
+  assert.doesNotMatch(written, /补充说明/);
   assert.match(said({ ...base, state: "closed", result: "问题自己好了" }), /不用决定了：问题自己好了/);
   assert.match(said({ ...base, kind: "notice", state: "closed", options: [], result: "已处理" }), /已处理/);
   const noticeOpen = JSON.stringify(render({ ...base, kind: "notice", options: [] }).body.elements);
@@ -95,6 +97,17 @@ test("a card shows its options while it's open, and what became of it after", ()
     /处理说明：清了 3GB/,
   );
   assert.ok(!said({ ...base, kind: "notice", state: "closed", options: [], result: "已处理" }).includes("处理说明"));
+});
+
+test("Feishu keeps the note alongside a choice while waiting and after execution", () => {
+  for (const state of ["decided", "done"] as const) {
+    const card = render({ ...base, state, choice: 0, answer: "只删 *副本*" });
+    assert.match(JSON.stringify(card.body.elements), /你选了「删」/);
+    assert.deepEqual(card.body.elements.at(-1), {
+      tag: "div",
+      text: { tag: "plain_text", content: "补充说明：只删 *副本*" },
+    });
+  }
 });
 
 test("feishu CLI calls leave the HTTP loop available", async () => {
@@ -466,6 +479,45 @@ esac
     ],
     "a submitted note and a plain click both count, the click with no empty text",
   );
+});
+
+test("feishu: an empty optional handling note still submits a notice", async () => {
+  const lark = join(dir, "lark-cli-empty-note");
+  writeFileSync(
+    lark,
+    `#!/bin/sh
+case "$*" in
+  *"event consume"*)
+    echo '{"action_name":"handling_note_submit_8","action_tag":"button","action_value":"","form_value":"{","operator_id":"ou_me","message_id":"om_8"}'
+    echo '{"action_name":"handling_note_submit_8","action_value":"","form_value":"{\\"note\\":[\\"已处理\\"]}","operator_id":"ou_me","message_id":"om_8"}'
+    echo '{"action_name":"handling_note_submit_8","action_value":"","form_value":"[]","operator_id":"ou_me","message_id":"om_8"}'
+    echo '{"action_name":"handling_note_submit_8","action_value":"","form_value":"true","operator_id":"ou_me","message_id":"om_8"}'
+    echo '{"action_name":"ask_text_submit_7","action_tag":"button","action_value":"","form_value":"","operator_id":"ou_me","message_id":"om_7"}'
+    echo '{"action_name":"handling_note_submit_9","action_tag":"button","action_value":"","form_value":"","operator_id":"ou_me","message_id":"om_9"}'
+    exec sleep 30 ;;
+  *) cat > /dev/null; echo '{"ok":true,"data":{"message_id":"om_9"}}' ;;
+esac
+`,
+  );
+  chmodSync(lark, 0o755);
+  const stop = new AbortController();
+  const answers: unknown[][] = [];
+  let answered = () => {};
+  const click = new Promise<void>((resolve) => (answered = resolve));
+  const hub = {
+    async nextCard() {
+      await Promise.race([click, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      stop.abort();
+      return { card: null };
+    },
+    async answer(...args: unknown[]) {
+      answers.push(args);
+      answered();
+      return { changed: true };
+    },
+  };
+  await feishu({ hub: hub as any, options: { user: "ou_me", lark }, log: () => {}, signal: stop.signal });
+  assert.deepEqual(answers, [[9, { choice: 0, by: "ou_me", ref: "om_9" }]]);
 });
 
 test("feishu: an ask card's text form answers with the words and no choice", async () => {
